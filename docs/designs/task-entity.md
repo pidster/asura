@@ -1,7 +1,9 @@
 # Task entity
 
-Status: **Proposed (draft for owner review), 2026-11-16.** No code exists for
-this design. The model, records, lifecycle and interfaces below are written to
+Status: **Proposed (draft for owner review), 2026-11-16; revised 2026-12-01
+against the code on `main` at `46c8829`.** The
+[revision of 2026-12-01](#revision-of-2026-12-01) lists what changed and why.
+No code exists for this design. The model, records, lifecycle and interfaces below are written to
 be implementation-ready for slices [TK1 to TK5](#delivery-slices) once the
 owner answers the [open owner decisions](#open-owner-decisions) TQ1 to TQ6.
 Each recommendation is the assumed answer in the text; a different answer
@@ -197,8 +199,10 @@ Rules, selected:
    binds to the same current task.
 4. **A turn may have no task** (TQ1). It then behaves exactly as today:
    exact approvals only, no envelope.
-5. **Jobs.** A model job is bound to the task of the turn that started it,
-   derived through its kind 26 origin reference to the kind 21. A person job
+5. **Jobs.** A model job is bound to the task of the turn that started it.
+   The binding is derived: the kind 26 model origin names a kind 14
+   (operation, generation, ordinal), and that operation's kind 21 names the
+   task. Kind 26 already records the agent (field 2, 0 today). A person job
    (`!`, `!!`) is never bound to a task: it is the person's own command and
    a task end does not stop it.
 6. **Per-agent queue.** The task owns no queue. Its jobs wait in their
@@ -219,6 +223,23 @@ Rules, selected:
 10. **Standalone tasks.** The D0 note that "a task may be submitted without a
     conversation" maps to a CLI command that targets a conversation. Creating
     a conversation together with its first task is deferred (TQ6).
+
+### Options for subagent work
+
+Rule 9 selects child tasks. The subagent runtime does not exist yet
+([AQ1](tool-job-controller.md#agents-queues-and-slots) makes the agent a keyed
+dimension; kind 26 field 2 and replay accept only agent 0). The choice here
+fixes only what a subagent's work binds to.
+
+| Option | Description | Benefits | Costs |
+| --- | --- | --- | --- |
+| A. Child task per delegation (selected) | The parent agent creates a child task with its own goal, owned by the subagent; the child names its parent | Each delegation has a goal, an end and a claim the parent can check. The parent's end ends its children. Cedar entity hierarchy expresses envelope coverage | One more record per delegation. The subagent design must define the delegation tool |
+| B. Subagent turns bind to the parent task | No child entity. A subagent's turns name the parent task in kind 21 | No new records | Several agents' turns bind to one task, so "one current task per agent" no longer identifies the work. A delegation has no goal or end of its own. RT7's single agent key fails |
+| C. Subagent work is a job of the parent task | The job controller runs the subagent as one long job | Reuses job cancel and settlement | A model loop is not a tool effect. Jobs have no goal, no claim and no context of their own |
+
+**Selected: option A.** It keeps the rule "one task, one agent", and the
+parent cancels a delegation by ending its child task. Slice TK6 implements
+it after the subagent design.
 
 ### Ownership
 
@@ -246,7 +267,7 @@ flowchart TD
     end
     Journal[("Journal: kind 37 and existing kinds")]
     Model["Model (untrusted proposer)"]
-    TUI -->|"TaskCreate, TaskEnd, TaskAnswer, TaskList, TaskShow"| Ctl
+    TUI -->|"TaskCreate, TaskEnd, TaskAnswer, TaskList, TaskShow, TaskObserve"| Ctl
     CLI -->|"Same messages"| Ctl
     Ctl -->|"Authorized person command"| Task
     Model -->|"task show, propose, complete (tool call)"| Tools
@@ -262,7 +283,7 @@ flowchart TD
     Pol -->|"Kind 36 ended, kind 35 activated"| Task
     Comp -->|"Task line for the turn"| Task
     Task -->|"Task events"| Audit
-    Task -->|"TaskChanged events"| Ctl
+    Task -->|"TaskObservation replies"| Ctl
 ```
 
 | Owner | Owns | Does not own |
@@ -311,13 +332,24 @@ rule is `Corrupt`.
 | 8 | origin form | u8 | 1 control request, 2 tool call, 3 none |
 | 9 | origin reference | form 1: request ID (16), request digest (32); form 2: operation ID (16), generation (u64), ordinal (u32); form 3: absent | Form 2 names a kind 14 of the same operation |
 | 10 | code | u8 | `claim_answered`: 1 confirm, 2 reject. `end_requested`: 1 `completed`, 2 `cancelled`, 3 `project_revoked`, 4 `parent_ended` (TK6). Other events: 0 |
-| 11 | text | u16 length, UTF-8 | `created`: the goal, 1–4,096 bytes. `claimed`: the claim summary, 1–4,096 bytes. `claim_answered` with reject: the reason, 0–1,024 bytes. Other events: empty |
+| 11 | text | u16 length, UTF-8 | Form 1 only. `created`: the goal, 1–4,096 bytes. `claim_answered` with reject: the reason, 0–1,024 bytes. Every form 2 and form 3 record, and other form 1 events: empty |
 
-Maximum payload: 4,218 bytes. No record holds a path, a command or policy
-text. The goal and summary are text that the person or the model wrote; they
-pass the same secret detection and stored-value redaction as a kind 18 input
-before the record is written ([secret detection](secret-detection.md)).
-TK1 reuses that path; it adds no second detector.
+Maximum payload: 4,210 bytes (111 bytes of fixed fields with the 48-byte
+form 1 reference, 2 bytes of length and 4,096 of text). No record holds a
+path, a command or policy text.
+
+Text has one source (selected):
+
+- **Person text** (form 1) is stored in kind 37, as the person's prompt is
+  stored in kinds 18 and 21. No secret detection runs on person prompts
+  today, and none runs on a goal. A secret the person types into a goal has
+  the same exposure as one typed into a prompt.
+- **Model text** (form 2) is not copied. A model goal (`created`) or claim
+  summary (`claimed`) is derived from the named kind 14: its stored argument
+  text, parsed with the tool's argument reader. That text was already
+  redacted before kind 14 was written
+  ([TCR-R3](tool-call-records.md#required-behavior)). A `run` decision
+  requires retained arguments, so the source always exists.
 
 ### Who may write which event
 
@@ -362,11 +394,11 @@ Selected. Storage applies these rules per frame, in order.
 
 | Rule | Condition | Failure |
 | --- | --- | --- |
-| RT1 | `created`: the task ID is unused in `G`; the conversation is known; the agent is 0 (until the subagent design); the parent is zero (until TK6); the text is 1–4,096 bytes of UTF-8; at most 256 open tasks after the event | `Corrupt` |
+| RT1 | `created`: the task ID is unused in `G`; the conversation is known; the agent is 0 (until the subagent design); the parent is zero (until TK6); form 1 text is 1–4,096 bytes of UTF-8 and form 2 text is empty; at most 256 open tasks after the event | `Corrupt` |
 | RT2 | Every later event names a known task, and its revision is the current revision + 1 | `Corrupt` |
 | RT3 | Event, actor, origin form, from state and code match the [event table](#who-may-write-which-event) | `Corrupt` |
 | RT4 | Form 1: the request ID is unused or is this record's own request in `R` | `Corrupt` |
-| RT5 | Form 2: the operation's kind 21 binds it to this task (`claimed`) or to the same agent (`created`), and the kind 14 at that ordinal exists with the `task` tool's operation code | `Corrupt` |
+| RT5 | Form 2: the operation's kind 21 binds it to this task (`claimed`) or to the same agent (`created`); the kind 14 at that ordinal exists with decision `run` and operation code 18 (`created`) or 19 (`claimed`); its stored argument holds a `goal` or `summary` of 1–4,096 bytes | `Corrupt` |
 | RT6 | `ended`: every turn bound to the task has a kind 8; every model job bound to it has a kind 28; from TK5, every kind 36 grant of the task is closed; all at earlier sequences | `Corrupt` |
 | RT7 | Kind 21 with a nonzero bound task: the task exists, is `active` or `claimed`, and its agent key is (this conversation, 0) | `Corrupt` |
 | RT8 | Derived transitions apply as [listed](#derived-transitions) | Not a failure; deterministic |
@@ -375,7 +407,9 @@ Selected. Storage applies these rules per frame, in order.
 
 | Fact | Recorded or derived | Source |
 | --- | --- | --- |
-| Task ID, conversation, agent, parent, creator, goal | Recorded once | Kind 37 `created` |
+| Task ID, conversation, agent, parent, creator | Recorded once | Kind 37 `created` |
+| Goal | Recorded once | Kind 37 `created` text (person), or the `goal` argument of the kind 14 it names (model) |
+| Claim summary | Recorded once | The `summary` argument of the kind 14 that the `claimed` record names |
 | State and revision | Derived | Fold of kind 37 records and derived transitions |
 | End cause | Derived | The `end_requested` code, `claim_answered` confirm (`completed`) or the derived `superseded` |
 | Bound turns | Recorded per turn | Kind 21 task field |
@@ -393,7 +427,7 @@ index table before its code.
 | Index | Key | Value | Retention |
 | --- | --- | --- | --- |
 | `t` task | Task ID, 0 | Conversation, agent, parent, state, revision, end cause, `created` locator, last locator | Kept after `ended`, so that ended tasks stay listable |
-| `k` conversation task | Conversation ID, kind 37 `created` sequence | Task ID | Kept with `t` |
+| `k` conversation task event | Conversation ID, kind 37 sequence (every event) | Task ID, event, code | Kept with `t`. `TaskList` reads the `created` entries; `TaskObserve` reads all of them as an event cursor |
 
 Both letters are lowercase because every uppercase letter is in use, as
 for `p`. A checkpoint stores each open task (at most 256) with its `t`
@@ -475,7 +509,8 @@ task. No timer is attached.
 | Completion: the person ends it as done (`/task done`) | `ending` | `completed` |
 | Cancel by the person (`/task cancel`) | `ending` | `cancelled` |
 | Supersession: the person starts or accepts a replacement with `replace` | `ending` | `superseded` |
-| Revocation: the project's identity changes or the project is unregistered | `ending` | `project_revoked` |
+| Revocation: the project's retained identity changes | `ending` | `project_revoked` |
+| Revocation: the project is unregistered | Not designed: no unregister operation exists ([revocation triggers](tool-job-controller.md#security-and-authority)). That operation adds this trigger with cause `project_revoked` | — |
 | Revocation: the parent task enters `ending` (child tasks, TK6) | `ending` | `parent_ended` |
 | Revocation of the envelope or of a grant | None. The task stays `active`; only the grant ends | — |
 | Client disconnect | None. Tasks outlive clients | — |
@@ -519,12 +554,14 @@ that no new work binds to the task while the rest settles.
    path: kind 36 `ended` with cause 6 `task_ended`, then kind 35
    `activated`, without the solver.
 3. **Turn.** If a bound turn runs, the task owner asks the conversation owner
-   to cancel it with the new kind 7 cause `task_ended` (the next free cause
-   code). Tool calls of that turn are then refused under the existing cancel
+   to cancel it with the new kind 7 and kind 8 cause 11 `task_ended` (the
+   next free code after 10 `steering`). Tool calls of that turn are then refused under the existing cancel
    rules.
 4. **Jobs.** The task owner asks the job controller to cancel every unsettled
-   job bound to the task: requester 4 service, the new reason `task_ended`
-   (the next free [job reason code](tool-job-controller.md#job-reason-codes)).
+   job bound to the task: requester 4 service, the new reason 24
+   `task_ended`. The codec's `JobReason` ends at 23 `policy_changed` (PL3);
+   the [job reason table](tool-job-controller.md#job-reason-codes) lists
+   codes to 20 and TK1 brings it up to date.
    Queued jobs settle `not_started`; running jobs stop under the existing
    TERM-to-KILL wind-down bound.
 5. **Settle.** On each kind 8, kind 28 and kind 36 closing commit, the task
@@ -584,23 +621,32 @@ stops new jobs of the task, and the envelope permits match only jobs whose
 
 ### Kind 36 changes (TK5, in place)
 
+Kind 36 today (`PolicyGrant` in `asura-storage`) holds `task_conversation`
+and `task_agent`, which are the agent key, and a job ID that must be
+nonzero. Causes 1 to 5 are valid.
+
 | Change | Rule |
 | --- | --- |
-| Task field | Today: (conversation, agent). Becomes: agent key (conversation, agent) and task ID (16 bytes, zero when the job has no task) |
-| Cause 6 `task_ended` | `cancelled` and `ended` events; for grant kind 2 (envelope) only |
+| Agent key | `task_conversation` and `task_agent` keep their encoding and become the agent key (renamed in the design and code only) |
+| Task ID (new field, 16 bytes) | Nonzero exactly for grant kind 2 (envelope). Zero for grant kind 1 (approval): its task is derived through its job, so it is not recorded twice |
+| Job ID | Nonzero exactly for grant kind 1. Zero for grant kind 2: an envelope covers the task's jobs, not one job |
+| Cause 6 `task_ended` | `cancelled` and `ended` events of grant kind 2 only. The cause range in validation becomes 1–7 |
 | Cause 7 `replaced` | `ended` event of an envelope replaced by a newer one |
 | Replay R14 addition | A grant kind 2 `requested` names a task that is `active` or `claimed`; cause 6 requires the task in `ending` |
 
-Kind 34 changes the same task field in place. TK5 updates the
-[security policy](security-policy.md) design (SP-D1, kind 34, kind 36) before
-its code.
+Kind 34 (`PolicyDecision`) does not change. Its subject is a job or an
+agent, and a job's task is derived through the job's kind 26 and kind 21,
+so a task field would be a second source. TK5 updates the
+[security policy](security-policy.md) design (SP-D1, kind 36, the grant
+shape and the Cedar envelope example) before its code.
 
 ## Interfaces
 
 ### Control API (protocol 0.1, schema change in place)
 
 Selected. New `Envelope` body messages take the next free field numbers at
-TK1 (81 or later; PL7's approval messages may take the first ones). Every
+TK1. The `body` oneof ends at 80 (`PolicyReply`), so the task messages take
+81 to 90 unless PL7's approval messages land first. Every
 mutating command carries a request ID; a repeated request ID with the same
 digest returns the original reply; a different digest returns `conflict`
 (existing `R` index rule). A reply is sent only after the record is durable.
@@ -613,6 +659,8 @@ digest returns the original reply; a different digest returns `conflict`
 | `TaskList` | Optional project ID; optional conversation ID; `include_ended`; `after` cursor (task ID); limit 1–64 | `TaskListReply`: summaries, next cursor | TK1 |
 | `TaskShow` | Task ID | `TaskDetail` | TK1 |
 | `TaskReply` | Task ID; revision; error | — | TK1 |
+| `TaskObserve` | Conversation ID; `after_sequence` (the last kind 37 sequence the client holds, 0 at first); `after_revision` (the activity revision the client holds, 0 at first) | `TaskObservation` | TK1 |
+| `TaskObservation` | Activity revision; up to 32 task events after `after_sequence`, oldest first, each with its kind 37 sequence, task ID, event, code and the derived transitions it caused (task ID and derived cause); a `more` flag; for the main agent, each as an optional `TaskSummary`: the current task, the waiting proposal and the latest task that entered `ending` or `ended` | — | TK1 |
 
 `TaskSummary`: task ID, conversation ID, project ID, agent, parent, state,
 revision, goal preview (at most 160 bytes, display-escaped), creator, end
@@ -623,9 +671,36 @@ rejection reason, the bound turn count, at most 64 bound job IDs with an
 overflow count, the envelope summary (TK5: grant ID, state, cause), and the
 derived residual effects.
 
-`ConversationEvent` gains `TaskChanged`: task ID, revision, state, end
-cause and activity text. It is published after each kind 37 commit and each
-activity change of a bound job.
+Clients learn of task changes through `TaskObserve`, a long poll in the
+pattern of `ObserveService`. `ConversationEvent` is not used: it describes
+one operation (it carries an operation ID and cursor), and a task outlives
+its turns.
+
+Task events and activity have different sources:
+
+- **Events** come from the journal. `after_sequence` is a cursor over the
+  conversation's kind 37 records in the `k` index, so a client that misses
+  several transitions between polls reads every one of them, in order, and
+  writes one transcript line per event. Derived transitions (`superseded`,
+  `proposal_replaced`) are returned with the record that caused them, as
+  replay derives them. With `more` set, the client polls again at once. The
+  cursor survives restart, because the sequences are durable.
+- **Activity** (`running`, `waiting: ...`, `idle`) is derived and not
+  journaled. The task owner keeps one activity revision per conversation in
+  memory and increments it on each activity change of a bound job or turn.
+  After a restart the `service_epoch` differs and the client sends
+  `after_revision` 0; the snapshot then carries the current activity. A
+  missed intermediate activity is not shown, which is acceptable because
+  activity is a live view, not history.
+
+The reply is sent at once when a kind 37 exists after `after_sequence` or
+the held activity revision is older, and otherwise when either next
+changes. A waiting `TaskObserve` ends on the change, on client detach and on
+shutdown (`closed`); it has no time limit. One request is outstanding per
+attachment ([system architecture](system-architecture.md)), so a client
+observes tasks on an attachment of its own, as it does for `ObserveService`.
+At most 16 `TaskObserve` requests wait in the service; the 17th is refused
+with `busy`.
 
 Errors:
 
@@ -637,6 +712,7 @@ Errors:
 | `invalid_state` | The action does not apply to the state, such as `confirm` on an `active` task |
 | `invalid_goal` | Empty, above 4,096 bytes or not UTF-8 |
 | `tasks_full` | 256 open tasks in the service |
+| `busy` | A 17th waiting `TaskObserve` in the service |
 | `conflict` | Same request ID with a different digest |
 | `unavailable` | Journal unavailable or held; nothing was recorded |
 | `closed` | The service is stopping |
@@ -697,7 +773,9 @@ tasks: 3 open · 1 ending (waiting for job 7f3a1c02 cleanup) · 1 proposal waiti
 ### Context composer
 
 Selected (TK3). The context block gains one service-written **task
-segment**, new manifest segment kind 8 `task`, at full fidelity. It follows
+segment**, new manifest segment kind 10 `task`, at full fidelity. Kinds 1
+to 9 are in use: 1 to 7 in the turn-start manifest (`context.rs`) and 8
+`tool_call` and 9 `tool_result` in CC4 request manifests. It follows
 the omitted-range line and precedes the job notice (CCR9: task state after
 the stable prefix). The composer revision becomes 6. The segment's source
 digest is SHA-256 over the task ID, the revision and the text it shows.
@@ -729,7 +807,15 @@ Rules:
 
 Selected (TK4). A grouped model tool under the
 [consolidated tools](consolidated-tools.md) contract; the service parses the
-arguments. Kind 14 operation codes 17 to 19 (the next free codes).
+arguments. Kind 14 operation codes 17 to 19 (the next free codes; `job`
+holds 11 to 16). The tool takes registry position 5, after `job`.
+
+Two code facts change with it. `RegisteredTool::lookup` maps every
+position from 4 to `Job`; it gains an explicit position 4 and position 5
+`Task`. `ToolOperation::job_result` treats every code from 10 as resolving
+with kind 29; it becomes the range 10 to 16, so codes 17 to 19 resolve with
+kind 15. TK4 updates JR11 and the
+[operation table](tool-call-records.md#operation-codes) before its code.
 
 | Code | Command | Arguments | Result |
 | --- | --- | --- | --- |
@@ -826,7 +912,7 @@ sequenceDiagram
         T->>J: Kind 37 created (person, form 1, R), new task ID
         J-->>T: Durable
         T-->>C: TaskReply(task, revision 1)
-        C-->>P: Reply and TaskChanged(active)
+        C-->>P: TaskReply, then TaskObservation(active)
     end
     Note over P,V: Later, the person sends a message (kind 18)
     V->>T: Current task of agent (conversation, 0)?
@@ -836,7 +922,7 @@ sequenceDiagram
     V->>K: Compose request 1
     K->>T: Task line for this turn
     T-->>K: Goal, state, claim state
-    K-->>V: Input with task segment (kind 8)
+    K-->>V: Input with task segment (kind 10)
 ```
 
 ### TE-Q2: completion claim and confirmation
@@ -863,7 +949,7 @@ sequenceDiagram
         J-->>T: Durable
         T-->>R: Claim recorded
         R->>J: Kind 15 result text
-        T-->>P: TaskChanged(claimed), claim panel
+        T-->>P: TaskObservation(claimed), claim panel
     end
     Note over P,T: No time limit. Closures: answer, a newer claim, task end, revocation
     alt Person confirms
@@ -873,7 +959,7 @@ sequenceDiagram
     else Person rejects with a reason
         P->>T: TaskAnswer(reject, reason)
         T->>J: Kind 37 claim_answered reject
-        T-->>P: TaskChanged(active)
+        T-->>P: TaskObservation(active)
         Note over T: The next turn's task segment shows the reason
     else Revision changed meanwhile
         T-->>P: stale_revision with the current revision
@@ -915,7 +1001,7 @@ sequenceDiagram
     T->>T: RT6 holds: all bound work terminal and grants closed
     T->>J: Kind 37 ended
     J-->>T: Durable
-    T-->>T: Publish TaskChanged(ended, cause, residual)
+    T-->>T: Next TaskObservation shows ended, cause, residual
 ```
 
 ## Failure and recovery
@@ -983,11 +1069,13 @@ flowchart TD
 | Proposals per agent | 1 | A newer proposal replaces the older |
 | Goal and claim summary | 4,096 bytes UTF-8 | `invalid_goal` or tool refusal |
 | Rejection reason | 1,024 bytes | Validation error |
-| Kind 37 payload | 4,218 bytes | Codec bound |
+| Kind 37 payload | 4,210 bytes | Codec bound |
 | `TaskList` page | 64 summaries, within the 64 KiB control frame | Next cursor |
+| Waiting `TaskObserve` requests | 16 per service | `busy` |
+| Task events per `TaskObservation` | 32 | `more` flag; the client polls again |
 | Bound job IDs in `TaskDetail` | 64, with an overflow count | Overflow count |
 | Child depth (TK6) | 3 below the root | Refused by the parent's delegation tool |
-| Open child tasks per task (TK6) | 8 | Enqueued in the parent agent's queue with the reason `waiting: 8 child tasks running` (AQ1), not refused |
+| Open child tasks per task (TK6) | 8 | Proposed: the ninth delegation waits with the reason `waiting: 8 child tasks running` (AQ1), not refused. The agent queue holds job starts today; the subagent design decides where a delegation waits |
 
 ### Authority
 
@@ -1014,12 +1102,12 @@ Threats and controls:
 | Stale answer applies to a newer claim or proposal | Every answer carries the expected revision; mismatch is `stale_revision` |
 | A job of an ended task uses the envelope | The fence stops new jobs; running jobs are cancelled; envelope permits match only the task's jobs |
 | Cross-project use | A task's project is its conversation's; the Cedar loader requires `task.project` to equal the job's project |
-| A secret in goal text | The kind 18 secret detection and redaction run before the record |
+| A secret in goal text | Model text is redacted before kind 14 (TCR-R3) and kind 37 does not copy it. Person text is stored as the person's prompt is: no detection runs on prompts today, so a goal adds no new exposure. A later prompt detector covers goals through the same path |
 | A remote client | Not in scope; remote hosts need their own design |
 
-Data handling: goal, summary and reason text live only in kind 37 and in
-model context of the same conversation. Telemetry and audit carry IDs and
-codes only.
+Data handling: person goal and reason text live only in kind 37, model goal
+and summary text only in kind 14, and both in model context of the same
+conversation. Telemetry and audit carry IDs and codes only.
 
 ## Validation
 
@@ -1032,7 +1120,7 @@ loopback model, plus one real-model journey per slice.
 
 | ID | Slice | Case |
 | --- | --- | --- |
-| TK-U1 | TK1 | Kind 37 codec: every event at minimum and maximum size; every invalid field `Corrupt` |
+| TK-U1 | TK1 | Kind 37 codec: every event at minimum and maximum size (4,210 bytes); every invalid field `Corrupt`; form 2 and form 3 records with any text `Corrupt` |
 | TK-U2 | TK1 | Replay RT1–RT8: every allowed transition, every forbidden actor/state/code combination, revision gaps |
 | TK-U3 | TK1 | Derived transitions: supersession, proposal replacement, claim replacement, revision increments |
 | TK-U4 | TK1 | Kind 21 binding: zero, current task, `ending` task (Corrupt), wrong agent (Corrupt) |
@@ -1040,9 +1128,9 @@ loopback model, plus one real-model journey per slice.
 | TK-U6 | TK1 | Limits: 256 open tasks, 4,096-byte goal, `task_open`, duplicate and conflicting request IDs |
 | TK-U7 | TK1 | Checkpoint round trip with open and `ending` tasks equals genesis replay |
 | TK-U8 | TK3 | Task segment text, label variants, byte-stable base under CC4, manifest digest, no segment without a task |
-| TK-U9 | TK4 | Tool argument parsing, refusals, record order kind 14, 37, 15 |
+| TK-U9 | TK4 | Tool argument parsing, refusals, record order kind 14, 37, 15; codes 17 to 19 resolve with kind 15 and never kind 29; registry position 5 looks up `task`; the derived goal and summary equal the kind 14 stored argument; RT5 rejects a kind 14 that is not `run` |
 | TK-U10 | TK5 | Cedar loader: `Task` hierarchy, optional `task`, project equality; envelope permit matches the task and descendants only |
-| TK-U11 | TK5 | Kind 36 and kind 34 task fields; causes 6 and 7; R14 additions |
+| TK-U11 | TK5 | Kind 36 task ID and job ID by grant kind (each wrong combination `Corrupt`); causes 6 and 7; R14 additions; kind 34 encoding unchanged |
 
 ### Integration (TK-I)
 
@@ -1058,7 +1146,7 @@ loopback model, plus one real-model journey per slice.
 | TK-I8 | TK1 | Two clients | Concurrent `TaskEnd` and `TaskCreate replace` | One wins; the other gets `stale_revision` or `invalid_state`; journal replays to the same state |
 | TK-I9 | TK1 | Active task | Project identity changes | `end_requested` `project_revoked`; turns and jobs cancelled |
 | TK-I10 | TK1 | A model job waiting for approval (with PL7) | `TaskEnd cancel` | Job `not_started` reason `task_ended`; kind 36 approval closed cause 3 |
-| TK-I11 | TK3 | Active task | Turn with a scripted model | Request input contains the task segment; manifest segment kind 8; restart recomposes the same digest |
+| TK-I11 | TK3 | Active task | Turn with a scripted model | Request input contains the task segment; manifest segment kind 10; restart recomposes the same digest |
 | TK-I12 | TK4 | Active task, scripted model calls `task complete` | Person confirms; second run person rejects | Confirm: `ending` then `ended`; reject: `active`, next turn shows the reason |
 | TK-I13 | TK4 | Proposal waiting | Restart, then accept | Proposal survives restart; accept makes it active |
 | TK-I14 | TK5 | Active envelope (PL8 fixture grant) | Task ends | Kind 36 `ended` cause 6 and kind 35 before kind 37 `ended`; a new job of the same conversation without the task is outside the envelope |
@@ -1075,7 +1163,7 @@ loopback model, plus one real-model journey per slice.
 | TK-E3 | TK2 | TUI: `/task` with a current task asks to replace; Keep leaves it unchanged |
 | TK-E4 | TK4 | TUI with the real system model: a proposal panel, accept, work, claim panel, confirm |
 | TK-E5 | TK5 with PL8 | Envelope approved for a task; a job writes inside without a prompt; task done; a new job in the same conversation asks again (PL-E5) |
-| TK-E6 | TK1 | Reconnect: two TUIs attached; one ends the task; the other shows `ended` |
+| TK-E6 | TK1 | Reconnect: two TUIs attached; one ends the task; the other's waiting `TaskObserve` returns and it shows `ended`. A detached TUI misses two create-and-end cycles; on reattach it reads all four events from its `after_sequence` and writes four transcript lines. After a service restart both resume from their sequence with activity revision 0 |
 
 ## Delivery slices
 
@@ -1084,11 +1172,11 @@ tests before the next slice that depends on it starts.
 
 | Slice | Delivers | Owned paths | Depends on | Gate |
 | --- | --- | --- | --- | --- |
-| TK1 | Kind 37 codec and replay, `t` and `k` indexes, checkpoint; kind 21 bound-task field (per-turn task ID removed); task owner with create, end, list, show, binding, fence and ending; kind 7 cause and job reason `task_ended`; control messages; `asura task`; `/status` line; audit events. Design updates first: conversation admission, segmented journal, tool job controller reason table | `asura-storage/src/authority/**` (kinds 21, 37), new `asura-service/src/task.rs` and `task/**`, turn admission in `conversation.rs`, job cancel entry in `job_controller`, `contracts/control/v1/control.proto`, `asura-control`, `asura-client`, `asura-cli` task command | This design, TQ1–TQ6 answered | TK-U1–U7, TK-I1–I10 (I10 when PL7 exists), TK-E1, TK-E6 |
+| TK1 | Kind 37 codec and replay, `t` and `k` indexes, checkpoint; kind 21 bound-task field (per-turn task ID removed); task owner with create, end, list, show, binding, fence and ending; kind 7 and kind 8 cause 11 and job reason 24 `task_ended`; control messages with `TaskObserve`; `asura task`; `/status` line; audit events. Design updates first: conversation admission, segmented journal, tool job controller reason table | `asura-storage/src/authority/**` (kinds 21, 37), new `asura-service/src/task.rs` and `task/**`, turn admission in `conversation.rs`, job cancel entry in `job_controller`, `contracts/control/v1/control.proto`, `asura-control`, `asura-client`, `asura-cli` task command | This design, TQ1–TQ6 answered | TK-U1–U7, TK-I1–I10 (I10 when PL7 exists), TK-E1, TK-E6 |
 | TK2 | TUI `/task`, `/tasks`, status bar, transcript lines, replace prompt; command catalogue; user guide entries | TUI command and status files, `docs/user/commands.md` | TK1 | TK-E2, TK-E3 |
-| TK3 | Composer task segment (kind 8), composer revision 6 | `asura-service/src/context/**` | TK1 | TK-U8, TK-I11 |
+| TK3 | Composer task segment (kind 10), composer revision 6 | `asura-service/src/context/**` | TK1 | TK-U8, TK-I11 |
 | TK4 | Model tool `task` (codes 17–19), proposals, claims, `TaskAnswer`, proposal and claim panels | `asura-service/src/tools/**` task tool, task owner answers, TUI panels | TK1, TK2, TK3 | TK-U9, TK-I12, TK-I13, TK-E4 |
-| TK5 | Cedar `Agent` and `Task`, `Job.task`, kinds 34 and 36 task fields, causes 6 and 7, task-end grant hook, PL-B re-measure. Design update first: security policy SP-D1, kinds 34 and 36 | `asura-policy` schema and loader, `asura-service/src/policy/**` grant end, `asura-storage` kinds 34 and 36 | TK1, PL3 | TK-U10, TK-U11, TK-I14–I17 |
+| TK5 | Cedar `Agent` and `Task`, `Job.task`, kind 36 task and job fields, causes 6 and 7, task-end grant hook, PL-B re-measure. Design update first: security policy SP-D1, kind 36, grant shape | `asura-policy` schema and loader, `asura-service/src/policy/**` grant end, `asura-storage` kind 36 | TK1, PL3 | TK-U10, TK-U11, TK-I14–I17 |
 | PL8 | Task envelopes ([security policy](security-policy.md#delivery-packets)) | As PL8 states | PL6, PL7, TK5 | PL-U12, PL-E5, TK-E5 |
 | TK6 | Child tasks: parent field, `parent_ended`, depth and fan-out, parent claims and answers | Subagent design first | TK5, TK4, the subagent design | Its own cases, added before code |
 
@@ -1102,7 +1190,7 @@ flowchart TD
     D["This design; TQ1 to TQ6 answered"] --> TK1["TK1: records, owner, control API, CLI, /status, audit"]
     TK1 --> TK2["TK2: TUI commands and status bar"]
     TK1 --> TK3["TK3: composer task segment"]
-    TK1 --> TK5["TK5: Cedar Task and Agent, kinds 34 and 36, grant end hook"]
+    TK1 --> TK5["TK5: Cedar Task and Agent, kind 36, grant end hook"]
     PL3["PL3: policy admission (implemented)"] --> TK5
     TK2 --> TK4["TK4: model tool task, proposals and claims"]
     TK3 --> TK4
@@ -1218,7 +1306,40 @@ conversation". Do you need that in the first slices?
 
 **Recommendation: A.**
 
+## Revision of 2026-12-01
+
+The design was checked against the code on `main` at `46c8829` (after PL3).
+These changes correct facts that disagreed with the code or with an owner
+rule. No owner decision changed; TQ1 to TQ6 remain open.
+
+| Change | Reason |
+| --- | --- |
+| Composer task segment is kind 10, not 8 | CC4 uses segment kinds 8 `tool_call` and 9 `tool_result` (`context.rs`, revision 5) |
+| `TaskObserve` and `TaskObservation` replace `ConversationEvent.TaskChanged`; the `k` index keys every kind 37 so task events are read by a durable cursor | `ConversationEvent` is an event of one operation, with an operation ID and cursor; a task outlives its turns. The long poll follows `ObserveService`. A snapshot alone would lose events between polls (review on PR 2) |
+| Model goal and claim summary are derived from kind 14, not copied into kind 37 | One source of truth. Kind 14 holds the redacted arguments already (TCR-R3), as kind 26 derives its command from kind 14 |
+| Person goal text is stored like a prompt, with no secret detection | The earlier text cited "kind 18 secret detection", which does not exist: no detector runs on person prompts |
+| Kind 37 maximum payload is 4,210 bytes | The field sum; the earlier 4,218 was 8 bytes high |
+| Kind 36: task ID only for envelopes; job ID zero for envelopes; kind 34 unchanged | Kind 36 requires a nonzero job today, which an envelope lacks. An approval's task and a decision's task are derived through the job |
+| Concrete codes: kind 7 and 8 cause 11, job reason 24 | The codec ends at cause 10 `steering` and reason 23 `policy_changed` |
+| Tool registry position 5; `job_result` and `lookup` changes named | `ToolOperation::job_result` is `>= ExecCmd` and `RegisteredTool::lookup` maps every position from 4 to `Job`; codes 17 to 19 would otherwise resolve as job results |
+| Project unregistration is not a trigger yet | No unregister operation exists (tool job controller) |
+| Model binding of jobs states the derivation path | Kind 26's model origin names a kind 14, not a kind 21 |
+| Options for subagent work added | The thread brief asked for options with a recommendation for parent and child tasks |
+| Child fan-out wait marked proposed | The agent queue holds job starts only; the subagent design owns delegation waits |
+
 ## Design verification
+
+Revision of 2026-12-01: each code fact in the revision table was read from
+`main` at `46c8829`: `asura-storage` record kinds (none above
+36), `Cause`, `JobReason`, `JobRequester`, `JobIntent`, `ToolOperation`,
+`RegisteredTool`, `TurnAccepted.task`, `Generated::Task`, the index tags
+(`A` to `Z` and `p`), `PolicyGrant` and `PolicyDecision`; `asura-service`
+`COMPOSER_REVISION` and the manifest segment kinds; the Cedar schema
+(`Task = { project }`, `Job.task`, `context.egress` on `Task`); and the
+`Envelope` oneof (last field 80) and `ServiceObservation` (last field 10) in
+`control.proto`. No product code or test was run. The changed Mermaid
+diagrams (ownership, TE-Q1 to TE-Q3, TE-P1) were rendered with Mermaid CLI
+11.4.2 into a temporary directory outside the repository and inspected.
 
 Recorded on 2026-11-16: written from the architecture, engineering and
 design-process documents, the core harness brief, loop closure, conversation
