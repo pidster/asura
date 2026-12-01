@@ -427,7 +427,7 @@ index table before its code.
 | Index | Key | Value | Retention |
 | --- | --- | --- | --- |
 | `t` task | Task ID, 0 | Conversation, agent, parent, state, revision, end cause, `created` locator, last locator | Kept after `ended`, so that ended tasks stay listable |
-| `k` conversation task | Conversation ID, kind 37 `created` sequence | Task ID | Kept with `t` |
+| `k` conversation task event | Conversation ID, kind 37 sequence (every event) | Task ID, event, code | Kept with `t`. `TaskList` reads the `created` entries; `TaskObserve` reads all of them as an event cursor |
 
 Both letters are lowercase because every uppercase letter is in use, as
 for `p`. A checkpoint stores each open task (at most 256) with its `t`
@@ -659,8 +659,8 @@ digest returns the original reply; a different digest returns `conflict`
 | `TaskList` | Optional project ID; optional conversation ID; `include_ended`; `after` cursor (task ID); limit 1–64 | `TaskListReply`: summaries, next cursor | TK1 |
 | `TaskShow` | Task ID | `TaskDetail` | TK1 |
 | `TaskReply` | Task ID; revision; error | — | TK1 |
-| `TaskObserve` | Conversation ID; `after_revision` (the observation revision the client holds, 0 at first) | `TaskObservation` | TK1 |
-| `TaskObservation` | Observation revision; for the main agent, each as an optional `TaskSummary`: the current task, the waiting proposal and the latest task that entered `ending` or `ended` | — | TK1 |
+| `TaskObserve` | Conversation ID; `after_sequence` (the last kind 37 sequence the client holds, 0 at first); `after_revision` (the activity revision the client holds, 0 at first) | `TaskObservation` | TK1 |
+| `TaskObservation` | Activity revision; up to 32 task events after `after_sequence`, oldest first, each with its kind 37 sequence, task ID, event, code and the derived transitions it caused (task ID and derived cause); a `more` flag; for the main agent, each as an optional `TaskSummary`: the current task, the waiting proposal and the latest task that entered `ending` or `ended` | — | TK1 |
 
 `TaskSummary`: task ID, conversation ID, project ID, agent, parent, state,
 revision, goal preview (at most 160 bytes, display-escaped), creator, end
@@ -674,14 +674,29 @@ derived residual effects.
 Clients learn of task changes through `TaskObserve`, a long poll in the
 pattern of `ObserveService`. `ConversationEvent` is not used: it describes
 one operation (it carries an operation ID and cursor), and a task outlives
-its turns. The task owner keeps one observation revision per conversation
-in memory. It increments the revision after each kind 37 commit, each
-derived transition and each activity change of a bound job. The reply is
-sent at once when the held revision is older, and otherwise when the
-revision next changes. The revision is not journaled; after a restart the
-`service_epoch` differs and the client starts again from 0. A waiting
-`TaskObserve` ends on the change, on client detach and on shutdown
-(`closed`); it has no time limit. One request is outstanding per
+its turns.
+
+Task events and activity have different sources:
+
+- **Events** come from the journal. `after_sequence` is a cursor over the
+  conversation's kind 37 records in the `k` index, so a client that misses
+  several transitions between polls reads every one of them, in order, and
+  writes one transcript line per event. Derived transitions (`superseded`,
+  `proposal_replaced`) are returned with the record that caused them, as
+  replay derives them. With `more` set, the client polls again at once. The
+  cursor survives restart, because the sequences are durable.
+- **Activity** (`running`, `waiting: ...`, `idle`) is derived and not
+  journaled. The task owner keeps one activity revision per conversation in
+  memory and increments it on each activity change of a bound job or turn.
+  After a restart the `service_epoch` differs and the client sends
+  `after_revision` 0; the snapshot then carries the current activity. A
+  missed intermediate activity is not shown, which is acceptable because
+  activity is a live view, not history.
+
+The reply is sent at once when a kind 37 exists after `after_sequence` or
+the held activity revision is older, and otherwise when either next
+changes. A waiting `TaskObserve` ends on the change, on client detach and on
+shutdown (`closed`); it has no time limit. One request is outstanding per
 attachment ([system architecture](system-architecture.md)), so a client
 observes tasks on an attachment of its own, as it does for `ObserveService`.
 At most 16 `TaskObserve` requests wait in the service; the 17th is refused
@@ -1057,6 +1072,7 @@ flowchart TD
 | Kind 37 payload | 4,210 bytes | Codec bound |
 | `TaskList` page | 64 summaries, within the 64 KiB control frame | Next cursor |
 | Waiting `TaskObserve` requests | 16 per service | `busy` |
+| Task events per `TaskObservation` | 32 | `more` flag; the client polls again |
 | Bound job IDs in `TaskDetail` | 64, with an overflow count | Overflow count |
 | Child depth (TK6) | 3 below the root | Refused by the parent's delegation tool |
 | Open child tasks per task (TK6) | 8 | Proposed: the ninth delegation waits with the reason `waiting: 8 child tasks running` (AQ1), not refused. The agent queue holds job starts today; the subagent design decides where a delegation waits |
@@ -1147,7 +1163,7 @@ loopback model, plus one real-model journey per slice.
 | TK-E3 | TK2 | TUI: `/task` with a current task asks to replace; Keep leaves it unchanged |
 | TK-E4 | TK4 | TUI with the real system model: a proposal panel, accept, work, claim panel, confirm |
 | TK-E5 | TK5 with PL8 | Envelope approved for a task; a job writes inside without a prompt; task done; a new job in the same conversation asks again (PL-E5) |
-| TK-E6 | TK1 | Reconnect: two TUIs attached; one ends the task; the other's waiting `TaskObserve` returns and it shows `ended`; after a service restart both observe again from revision 0 |
+| TK-E6 | TK1 | Reconnect: two TUIs attached; one ends the task; the other's waiting `TaskObserve` returns and it shows `ended`. A detached TUI misses two create-and-end cycles; on reattach it reads all four events from its `after_sequence` and writes four transcript lines. After a service restart both resume from their sequence with activity revision 0 |
 
 ## Delivery slices
 
@@ -1299,7 +1315,7 @@ rule. No owner decision changed; TQ1 to TQ6 remain open.
 | Change | Reason |
 | --- | --- |
 | Composer task segment is kind 10, not 8 | CC4 uses segment kinds 8 `tool_call` and 9 `tool_result` (`context.rs`, revision 5) |
-| `TaskObserve` and `TaskObservation` replace `ConversationEvent.TaskChanged` | `ConversationEvent` is an event of one operation, with an operation ID and cursor; a task outlives its turns. The long poll follows `ObserveService` |
+| `TaskObserve` and `TaskObservation` replace `ConversationEvent.TaskChanged`; the `k` index keys every kind 37 so task events are read by a durable cursor | `ConversationEvent` is an event of one operation, with an operation ID and cursor; a task outlives its turns. The long poll follows `ObserveService`. A snapshot alone would lose events between polls (review on PR 2) |
 | Model goal and claim summary are derived from kind 14, not copied into kind 37 | One source of truth. Kind 14 holds the redacted arguments already (TCR-R3), as kind 26 derives its command from kind 14 |
 | Person goal text is stored like a prompt, with no secret detection | The earlier text cited "kind 18 secret detection", which does not exist: no detector runs on person prompts |
 | Kind 37 maximum payload is 4,210 bytes | The field sum; the earlier 4,218 was 8 bytes high |
